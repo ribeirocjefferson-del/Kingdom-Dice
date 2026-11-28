@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kingdom Dice</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;background:#172331;color:#fff;
+ font-family:Arial,sans-serif;
+}
+header{
+ text-align:center;padding:20px;
+ background:#101923;border-bottom:3px solid #d7ae55;
+}
+h1{color:#f4cf78;margin:0}
+main{max-width:950px;margin:auto;padding:15px}
+.panel{
+ background:#263747;padding:16px;border-radius:12px;
+ margin-bottom:15px;
+}
+input{
+ padding:12px;border:0;border-radius:7px;
+ max-width:100%;width:100%;margin:5px 0;
+}
+button{
+ padding:11px 15px;border:0;border-radius:7px;
+ background:#e1b653;color:#20252b;
+ font-weight:bold;cursor:pointer;margin:3px;
+}
+button:disabled{opacity:.35;cursor:not-allowed}
+button.secondary{background:#52677c;color:white}
+.hidden{display:none!important}
+#board{
+ display:grid;grid-template-columns:repeat(8,1fr);
+ gap:3px;max-width:520px;margin:20px auto;
+}
+.tile{
+ aspect-ratio:1;background:#a8b58c;
+ border:2px solid #81906a;border-radius:5px;
+ margin:0;padding:0;font-size:clamp(17px,4vw,32px);
+ display:grid;place-items:center;
+}
+.tile.blue{background:#2678bd;border-color:#80c5fa}
+.tile.orange{background:#cf782e;border-color:#ffc17d}
+.tile.available{outline:3px solid #f7df69;outline-offset:-4px}
+#dice{font-size:65px;text-align:center;margin:10px}
+#players{display:flex;gap:10px;flex-wrap:wrap}
+.player{
+ background:#172331;padding:12px;border-radius:8px;
+ flex:1;min-width:130px;
+}
+#chat{
+ height:190px;overflow-y:auto;background:#111b25;
+ border-radius:8px;padding:10px;overflow-wrap:anywhere;
+}
+.msg{margin:8px 0}
+.system{color:#e8c46e;font-style:italic}
+#chatForm{display:flex;gap:5px;margin-top:8px}
+#chatText{flex:1;min-width:0}
+#status{color:#f3ce76;font-weight:bold}
+small{color:#bdc8d3}
+</style>
+</head>
+<body>
+
+<header>
+<h1>👑 KINGDOM DICE 🎲</h1>
+<p>Roll the dice. Expand your kingdom.</p>
+</header>
+
+<main>
+
+<section class="panel" id="menu">
+<h2>🏰 Entrar no reino</h2>
+
+<input id="name" maxlength="16" placeholder="Seu nome">
+
+<input id="room" maxlength="12" placeholder="Código da sala">
+
+<button id="create">Criar partida</button>
+<button id="join">Entrar na partida</button>
+
+<p id="connection">⚪ Desconectado</p>
+
+<small>
+O criador da sala será o anfitrião e controlará a partida.
+</small>
+</section>
+
+<section class="panel hidden" id="game">
+
+<h2>🌍 Kingdom Dice</h2>
+
+<div id="roomInfo"></div>
+<div id="players"></div>
+
+<p id="status">Aguardando...</p>
+
+<div id="dice">🎲</div>
+
+<div style="text-align:center">
+<button id="roll">🎲 Jogar dado</button>
+<button id="end" class="secondary">Encerrar turno</button>
+<button id="empire">👑 Declarar império</button>
+</div>
+
+<div id="board"></div>
+
+<p style="text-align:center">
+Clique nas casas vazias adjacentes ao seu território.
+</p>
+
+</section>
+
+<section class="panel hidden" id="chatPanel">
+<h2>💬 Chat do reino</h2>
+<div id="chat"></div>
+
+<form id="chatForm">
+<input id="chatText" maxlength="240" placeholder="Digite sua mensagem...">
+<button>Enviar</button>
+</form>
+</section>
+
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+let peer = null;
+let connection = null;
+let isHost = false;
+let myId = "";
+let game = null;
+let roomCode = "";
+
+function log(text,system=false){
+ const el=document.createElement("div");
+ el.className="msg"+(system?" system":"");
+ el.textContent=text;
+ $("chat").appendChild(el);
+ $("chat").scrollTop=$("chat").scrollHeight;
+}
+
+function notify(text){
+ log("📢 "+text,true);
+}
+
+// ================= MODERAÇÃO =================
+// Palavras bloqueadas (comparadas por palavra inteira, sem acento e com leetspeak).
+const BAD_WORDS=[
+ "porra","caralho","merda","puta","puto","putinha","buceta","boceta","cu","foda",
+ "foder","fodase","fuder","viado","viadinho","arrombado","arrombada","cacete",
+ "piroca","bosta","otario","otaria","idiota","imbecil","babaca","retardado",
+ "desgracado","desgracada","vagabundo","vagabunda","piranha","corno","punheta",
+ "xoxota","xereca","cuzao","vsf","vtnc","fdp","pqp","krl","crl","tnc",
+ "fuck","shit","bitch","asshole","dick","cunt","bastard","nigger","nigga","fag","faggot"
+];
+// Radicais: bloqueia qualquer palavra que COMECE com eles (ex.: fodido, caralhada).
+const BAD_STEMS=[
+ "fod","fud","caralh","porr","merd","bucet","bocet","putari","arromb","punhet",
+ "desgrac","vagabund","retardad","otari","cuza","piroc","xoxot","xerec","babac",
+ "imbecil","fuck","shit","bitch","asshol","nigg","fagg","cunt"
+];
+// Trechos bloqueados mesmo no meio de palavras juntas (ex.: filhodaputa).
+const BAD_INSIDE=["caralh","bucet","fuck","putaria","daputa","punhet","arromb"];
+
+const LEET={"4":"a","@":"a","3":"e","1":"i","0":"o","5":"s","$":"s","7":"t"};
+const squeeze=s=>s.replace(/(.)\1+/g,"$1");
+const BAD_SET=new Set(BAD_WORDS);
+const BAD_SQUEEZED=new Set(BAD_WORDS.map(squeeze).filter(w=>w.length>=4));
+
+function normWord(w){
+ return w.toLowerCase().normalize("NFD").replace(/\p{M}/gu,"")
+  .replace(/[4@310573$]/g,c=>LEET[c]||c)
+  .replace(/[^a-z]/g,"")
+  .replace(/(.)\1{2,}/g,"$1$1");
+}
+
+function isBad(raw){
+ const w=normWord(raw);
+ if(!w)return false;
+ if(BAD_SET.has(w)||BAD_SQUEEZED.has(squeeze(w)))return true;
+ if(BAD_STEMS.some(s=>w.startsWith(s)))return true;
+ return BAD_INSIDE.some(s=>w.includes(s));
+}
+
+// Letras separadas: "p u t a", "p.o.r.r.a"
+const SPACED_RE=/(?<![\p{L}\p{N}])(?:[\p{L}\p{N}@$][ .\-_*]+){2,}[\p{L}\p{N}@$](?![\p{L}\p{N}])/gu;
+
+function censor(text){
+ text=text.replace(SPACED_RE,run=>
+  isBad(run.replace(/[\s.\-_*]+/g,""))?run.replace(/\S/g,"*"):run
+ );
+ return text.replace(/[\p{L}\p{N}@$]+/gu,w=>isBad(w)?"*".repeat(w.length):w);
+}
+
+function cleanMessage(raw){
+ if(typeof raw!=="string")return "";
+ const msg=raw.slice(0,240)
+  .replace(/\s+/g," ")
+  .replace(/(.)\1{6,}/gu,"$1$1$1$1$1$1") // "kkkkkkkkkkkk" -> "kkkkkk"
+  .trim();
+ return censor(msg);
+}
+
+function cleanName(raw,fallback){
+ const name=censor(String(raw||"").replace(/\s+/g," ").trim().slice(0,16));
+ return name||fallback;
+}
+
+// Anti-spam
+const LOCAL_SPAM={cooldown:1200,windowMs:10000,maxInWindow:5,maxRepeat:2,maxStrikes:4,muteMs:15000};
+// O anfitrião é um pouco mais tolerante por causa do atraso da rede.
+const HOST_SPAM={cooldown:700,windowMs:10000,maxInWindow:6,maxRepeat:2,maxStrikes:4,muteMs:15000};
+
+function makeSpamGuard(){
+ return {times:[],last:"",repeat:0,strikes:0,mutedUntil:0};
+}
+
+function checkSpam(g,msg,cfg){
+ const now=Date.now();
+
+ if(now<g.mutedUntil){
+  return "🔇 Você está silenciado por spam. Aguarde "+Math.ceil((g.mutedUntil-now)/1000)+"s.";
+ }
+
+ const strike=text=>{
+  g.strikes++;
+  if(g.strikes>=cfg.maxStrikes){
+   g.mutedUntil=now+cfg.muteMs;
+   g.strikes=0;
+   g.times=[];
+   return "🔇 Muito spam! Você foi silenciado por "+(cfg.muteMs/1000)+"s.";
+  }
+  return text;
+ };
+
+ g.times=g.times.filter(t=>now-t<cfg.windowMs);
+ const last=g.times[g.times.length-1];
+ if(last&&now-last<cfg.cooldown){
+  return strike("⏳ Devagar! Espere um pouco entre as mensagens.");
+ }
+
+ const key=normWord(msg);
+ if(key&&key===g.last){
+  g.repeat++;
+  if(g.repeat>=cfg.maxRepeat){
+   return strike("🔁 Não repita a mesma mensagem.");
+  }
+ }else{
+  g.last=key;
+  g.repeat=0;
+ }
+
+ g.times.push(now);
+ if(g.times.length>cfg.maxInWindow){
+  return strike("⏳ Muitas mensagens em pouco tempo!");
+ }
+
+ return null;
+}
+
+const myGuard=makeSpamGuard();
+let guestGuard=makeSpamGuard();
+// =============================================
+
+function setConnection(text){
+ $("connection").textContent=text;
+}
+
+function enterGame(){
+ $("menu").classList.add("hidden");
+ $("game").classList.remove("hidden");
+ $("chatPanel").classList.remove("hidden");
+ $("roomInfo").textContent="Código da sala: "+roomCode;
+}
+
+function createPeer(){
+ return new Promise((resolve,reject)=>{
+  peer=new Peer({
+   debug:0
+  });
+
+  peer.on("open",id=>resolve(id));
+  peer.on("error",err=>reject(err));
+ });
+}
+
+function initialGame(){
+ return {
+  players:[
+   {id:"host",name:cleanName($("name").value,"Reino Azul"),color:"blue"},
+   {id:"guest",name:"Aguardando...",color:"orange"}
+  ],
+  board:Array(64).fill(null),
+  turn:0,
+  rolled:false,
+  movesLeft:0,
+  dice:null,
+  phase:"waiting",
+  winner:null
+ };
+}
+
+function broadcast(){
+ render();
+
+ if(isHost && connection && connection.open){
+  connection.send({
+   type:"state",
+   game:game
+  });
+ }
+}
+
+function startGame(){
+ game.board[9]="host";
+ game.board[54]="guest";
+ game.phase="playing";
+ notify("A partida começou!");
+ broadcast();
+}
+
+function adjacent(a,b){
+ const ax=a%8, ay=Math.floor(a/8);
+ const bx=b%8, by=Math.floor(b/8);
+ return Math.abs(ax-bx)+Math.abs(ay-by)===1;
+}
+
+function hasNeighbor(id,index){
+ return game.board.some((owner,i)=>
+  owner===id && adjacent(i,index)
+ );
+}
+
+function territory(id){
+ return game.board.filter(x=>x===id).length;
+}
+
+function currentPlayer(){
+ return game.players[game.turn];
+}
+
+function action(id,data){
+ if(!isHost || !game || game.phase!=="playing")return;
+
+ const current=currentPlayer();
+
+ if(current.id!==id)return;
+
+ if(data.action==="roll"){
+  if(game.rolled)return;
+
+  game.dice=Math.floor(Math.random()*6)+1;
+  game.movesLeft=game.dice;
+  game.rolled=true;
+
+  notify(current.name+" tirou "+game.dice+" no dado!");
+ }
+
+ if(data.action==="claim"){
+  const i=data.index;
+
+  if(!Number.isInteger(i)||i<0||i>=64)return;
+  if(!game.rolled||game.movesLeft<=0)return;
+  if(game.board[i]!==null)return;
+  if(!hasNeighbor(id,i))return;
+
+  game.board[i]=id;
+  game.movesLeft--;
+ }
+
+ if(data.action==="end"){
+  if(!game.rolled)return;
+
+  game.turn=(game.turn+1)%2;
+  game.rolled=false;
+  game.movesLeft=0;
+  game.dice=null;
+ }
+
+ if(data.action==="empire"){
+  if(territory(id)<20)return;
+
+  game.phase="finished";
+  game.winner=current.name;
+
+  notify(current.name+" DECLAROU SEU IMPÉRIO!");
+ }
+
+ broadcast();
+}
+
+function sendAction(data){
+ if(isHost){
+  action("host",data);
+ }else if(connection && connection.open){
+  connection.send({
+   type:"action",
+   data:data
+  });
+ }
+}
+
+function render(){
+ if(!game)return;
+
+ const me=isHost?"host":"guest";
+ const current=currentPlayer();
+ const myTurn=game.phase==="playing"&&current.id===me;
+
+ $("players").innerHTML="";
+
+ game.players.forEach(p=>{
+  const el=document.createElement("div");
+  el.className="player";
+  el.style.borderLeft="5px solid "+(p.color==="blue"?"#3498db":"#e67e22");
+  el.textContent=p.name+" — "+territory(p.id)+" casas";
+  $("players").appendChild(el);
+ });
+
+ if(game.phase==="waiting"){
+  $("status").textContent="⏳ Aguardando o segundo jogador...";
+ }else if(game.phase==="finished"){
+  $("status").textContent="🏆 "+game.winner+" venceu! IMPÉRIO DECLARADO!";
+ }else{
+  $("status").textContent=
+   (myTurn?"🟢 SUA VEZ":"⏳ Vez de "+current.name)+
+   (game.rolled?" | Casas restantes: "+game.movesLeft:" | Jogue o dado!");
+ }
+
+ $("dice").textContent=game.dice||"🎲";
+
+ $("roll").disabled=!myTurn||game.rolled;
+ $("end").disabled=!myTurn||!game.rolled;
+ $("empire").disabled=!myTurn||territory(me)<20;
+
+ const board=$("board");
+ board.innerHTML="";
+
+ game.board.forEach((owner,i)=>{
+  const tile=document.createElement("button");
+  tile.className="tile";
+
+  if(owner==="host"){
+   tile.classList.add("blue");
+   tile.textContent="🏰";
+  }else if(owner==="guest"){
+   tile.classList.add("orange");
+   tile.textContent="🏯";
+  }else{
+   tile.textContent="·";
+   if(myTurn&&game.rolled&&game.movesLeft>0&&hasNeighbor(me,i)){
+    tile.classList.add("available");
+   }
+  }
+
+  tile.disabled=!(
+   myTurn&&game.rolled&&game.movesLeft>0&&
+   owner===null&&hasNeighbor(me,i)
+  );
+
+  tile.onclick=()=>sendAction({
+   action:"claim",
+   index:i
+  });
+
+  board.appendChild(tile);
+ });
+}
+
+// Criar sala
+$("create").onclick=async()=>{
+ try{
+  roomCode=$("room").value.trim().toUpperCase()
+   .replace(/[^A-Z0-9]/g,"");
+
+  if(roomCode.length<3){
+   alert("Escolha um código de pelo menos 3 caracteres.");
+   return;
+  }
+
+  isHost=true;
+  setConnection("🟡 Criando sala...");
+
+  await createPeer();
+
+  // O código da sala determina o ID do anfitrião.
+  // Não use códigos muito comuns.
+  const hostId="kingdomdice-"+roomCode.toLowerCase();
+
+  // O ID precisa ser definido na criação do Peer.
+ }catch(e){
+  console.error(e);
+  setConnection("🔴 Erro ao criar sala: "+e.message);
+ }
+};
+
+// Criar Peer com ID personalizado
+async function hostRoom(){
+ roomCode=$("room").value.trim().toUpperCase()
+  .replace(/[^A-Z0-9]/g,"");
+
+ if(roomCode.length<3){
+  alert("Escolha um código de pelo menos 3 caracteres.");
+  return;
+ }
+
+ isHost=true;
+ const hostId="kingdomdice-"+roomCode.toLowerCase();
+
+ try{
+  peer=new Peer(hostId);
+  setConnection("🟡 Conectando...");
+
+  peer.on("open",()=>{
+   game=initialGame();
+   enterGame();
+   render();
+   setConnection("🟢 Sala aberta!");
+   notify("Sala criada! Compartilhe o código "+roomCode);
+  });
+
+  peer.on("connection",conn=>{
+   if(connection&&connection.open){
+    conn.close();
+    return;
+   }
+
+   connection=conn;
+   guestGuard=makeSpamGuard();
+
+   conn.on("data",data=>{
+    if(!data||typeof data!=="object")return;
+
+    if(data.type==="join"){
+     game.players[1].name=cleanName(data.name,"Visitante");
+     startGame();
+    }
+
+    if(data.type==="action"){
+     action("guest",data.data);
+    }
+
+    if(data.type==="chat"){
+     // O anfitrião filtra tudo, mesmo que o visitante modifique o próprio jogo.
+     const message=cleanMessage(data.message);
+     if(!message)return;
+
+     const blocked=checkSpam(guestGuard,message,HOST_SPAM);
+     if(blocked){
+      conn.send({type:"system",message:blocked});
+      return;
+     }
+
+     // Usa o nome registrado, para ninguém se passar por outro jogador.
+     const name=game.players[1].name;
+     log(name+": "+message);
+     conn.send({
+      type:"chat",
+      name:name,
+      message:message
+     });
+    }
+   });
+
+   conn.on("close",()=>{
+    notify("O outro jogador desconectou.");
+    if(game&&game.phase==="playing"){
+     game.phase="waiting";
+     game.players[1].name="Aguardando...";
+     broadcast();
+    }
+   });
+  });
+
+  peer.on("error",err=>{
+   setConnection("🔴 "+err.type);
+   if(err.type==="unavailable-id"){
+    alert("Este código já está sendo usado. Escolha outro.");
+   }
+  });
+
+ }catch(e){
+  setConnection("🔴 "+e.message);
+ }
+}
+
+$("create").onclick=hostRoom;
+
+// Entrar na sala
+$("join").onclick=async()=>{
+ roomCode=$("room").value.trim().toUpperCase()
+  .replace(/[^A-Z0-9]/g,"");
+
+ if(roomCode.length<3){
+  alert("Digite o código da sala.");
+  return;
+ }
+
+ isHost=false;
+ setConnection("🟡 Procurando sala...");
+
+ try{
+  peer=new Peer();
+
+  peer.on("open",()=>{
+   const hostId="kingdomdice-"+roomCode.toLowerCase();
+
+   connection=peer.connect(hostId,{reliable:true});
+
+   connection.on("open",()=>{
+    enterGame();
+    setConnection("🟢 Conectado!");
+
+    connection.send({
+     type:"join",
+     name:$("name").value.trim()||"Reino Laranja"
+    });
+   });
+
+   connection.on("data",data=>{
+    if(data.type==="state"){
+     game=data.game;
+     render();
+    }
+
+    if(data.type==="chat"){
+     log(data.name+": "+data.message);
+    }
+
+    if(data.type==="system"){
+     notify(data.message);
+    }
+   });
+
+   connection.on("error",()=>{
+    setConnection("🔴 Erro na conexão.");
+   });
+
+   connection.on("close",()=>{
+    setConnection("🔴 O anfitrião desconectou.");
+    notify("Conexão encerrada.");
+   });
+  });
+
+  peer.on("error",err=>{
+   setConnection("🔴 "+err.type);
+  });
+
+ }catch(e){
+  setConnection("🔴 "+e.message);
+ }
+};
+
+// Controles
+$("roll").onclick=()=>sendAction({action:"roll"});
+$("end").onclick=()=>sendAction({action:"end"});
+$("empire").onclick=()=>sendAction({action:"empire"});
+
+// Chat
+$("chatForm").onsubmit=e=>{
+ e.preventDefault();
+
+ const message=cleanMessage($("chatText").value);
+ if(!message)return;
+
+ const blocked=checkSpam(myGuard,message,LOCAL_SPAM);
+ if(blocked){
+  notify(blocked);
+  return;
+ }
+
+ const name=isHost&&game?game.players[0].name:cleanName($("name").value,"Jogador");
+
+ if(isHost){
+  log(name+": "+message);
+  if(connection&&connection.open){
+   connection.send({
+    type:"chat",
+    name:name,
+    message:message
+   });
+  }
+ }else if(connection&&connection.open){
+  connection.send({
+   type:"chat",
+   name:name,
+   message:message
+  });
+ }
+
+ $("chatText").value="";
+};
+</script>
+</body>
+</html>
